@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <mutex>
 
 #include <boost/asio/io_context.hpp>
 #include <libp2p/basic/scheduler.hpp>
@@ -93,7 +94,7 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         void cleanupOldRequests();
 
         /// NVI for stop()
-        void doStop();
+        void doStop() noexcept;
 
         std::shared_ptr<boost::asio::io_context> io_context_;
         std::shared_ptr<libp2p::basic::Scheduler> scheduler_;
@@ -105,6 +106,7 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         std::weak_ptr<merkledag::MerkleDagService> service_;
         Graphsync::BlockCallback block_cb_;
         std::unordered_map<CID, RequestTrackingInfo> tracked_requests_;
+        // Guards tracked_requests_, service_, block_cb_ and changes to started_.
         mutable std::mutex requested_cids_mutex_;
         std::atomic<bool> started_{ false };
     };

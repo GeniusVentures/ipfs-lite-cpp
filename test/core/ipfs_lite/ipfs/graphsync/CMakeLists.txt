@@ -20,3 +20,16 @@ target_link_libraries(graphsync_extension_test
     graphsync
     )
 set_target_properties(graphsync_extension_test PROPERTIES LINK_FLAGS "/FORCE:MULTIPLE")
+
+addtest(graphsync_stop_race_test
+    graphsync_stop_race_test.cpp
+    )
+target_link_libraries(graphsync_stop_race_test
+    graphsync
+    ipfs_merkledag_service
+    p2p::p2p_basic_scheduler
+    p2p::p2p_multiaddress
+    p2p::p2p_peer_id
+    p2p::p2p_varint_reader
+    GTest::gmock
+    )
