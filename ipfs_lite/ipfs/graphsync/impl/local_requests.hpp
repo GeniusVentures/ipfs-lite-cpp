@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <mutex>
 
 #include <libp2p/basic/scheduler.hpp>
 
@@ -150,8 +151,10 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         /// Creates Subscription for rejected request callback
         /// \param callback Callback which keeps track of request progress, it will
         /// receive RS_REJECTED_LOCALLY status asynchronously
-        /// \return Subscription tid=ed with callback
+        /// \return Subscription tied to the callback
         Subscription newRejectedRequest( Graphsync::RequestProgressCallback callback );
+
+        Subscription rejectDuplicate( RequestId request_id );
 
         /// Forwards responses to requests callbacks
         /// \param request_id request ID
@@ -172,20 +175,21 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         /// Subscription::Source::unsubscribe override
         void unsubscribe( uint64_t ticket ) override;
 
-        /// Calls rejected requests' callback functions in async manner
-        void asyncNotifyRejectedRequests();
+        NewRequest rejectRequest( Graphsync::RequestProgressCallback callback, RequestId active_id = 0 );
+        void       notifyRejectedRequests();
 
-        /// Helper fr cancelAll(), avoids reentrancy
-        static void cancelAll( RequestMap &requests );
+        static void notifyCancelled( const RequestMap &requests );
 
-        /// Returns the next available request id
+        /// Returns the next available request id with mutex_ held
         RequestId nextRequestId();
 
-        /// licp2p scheduler
+        /// libp2p scheduler
         std::shared_ptr<libp2p::basic::Scheduler> scheduler_;
 
         /// Feedback to GraphsyncImpl used to cancel requests
         CancelRequestFn cancel_fn_;
+
+        mutable std::mutex mutex_;
 
         /// All active requests
         RequestMap active_requests_;
@@ -199,9 +203,6 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         /// Indicates that rejected requests will be closed asynchronously in the
         /// next cycle
         bool rejected_notify_scheduled_ = false;
-
-        /// Current request id, incremented
-        RequestId current_request_id_ = 0;
 
         /// Current rejected id, always negative and decremented
         RequestId current_rejected_request_id_ = 0;

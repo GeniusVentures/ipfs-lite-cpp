@@ -111,7 +111,12 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         }
 
         auto ctx = findContext( peer, false );
-        assert( ctx );
+        if ( !ctx )
+        {
+            // stop() can remove the peer after canSendRequest().
+            logger()->error( "inconsistency in making request to network" );
+            return;
+        }
 
         logger()->trace( "makeRequest: {} has state {}", ctx->str, fmt::underlying( ctx->getState() ) );
 

@@ -33,7 +33,8 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         network_( std::move( network ) ),
         local_requests_( std::make_shared<LocalRequests>(
             std::move( scheduler ),
-            [this]( RequestId request_id, SharedData body ) { cancelLocalRequest( request_id, std::move( body ) ); },
+            [network = network_]( RequestId request_id, SharedData body )
+            { network->cancelRequest( request_id, std::move( body ) ); },
             generator ) ),
         io_context_( std::move( io_context ) ),
         reqgenerator_( std::move( generator ) )
@@ -61,9 +62,11 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         assert( callback );
 
         network_->start( shared_from_this() );
-        service_  = service;
-        block_cb_ = std::move( callback );
-        started_  = true;
+
+        std::lock_guard<std::mutex> lock( requested_cids_mutex_ );
+        service_ = service;
+        block_cb_.swap( callback );
+        started_ = true;
     }
 
     void GraphsyncImpl::stop()
@@ -75,26 +78,44 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         doStop();
     }
 
-    void GraphsyncImpl::doStop()
+    void GraphsyncImpl::doStop() noexcept
     {
-        if ( started_ )
+        Graphsync::BlockCallback callback;
         {
-            started_  = false;
-            block_cb_ = Graphsync::BlockCallback{};
+            std::lock_guard<std::mutex> lock( requested_cids_mutex_ );
+            if ( !started_ )
+            {
+                return;
+            }
+            started_ = false;
+            callback = std::move( block_cb_ );
             service_.reset();
+        }
+
+        try
+        {
             // weak, not shared_from_this(): doStop() also runs from ~GraphsyncImpl,
             // where the control block has expired and shared_from_this() throws
             // bad_weak_ptr. Network::stop() prunes expired feedbacks regardless.
             network_->stop( weak_from_this().lock() );
-            {
-                // Scoped rather than function-wide: network_->stop() and
-                // cancelAll() call out into other components and must not run
-                // under this lock.
-                std::lock_guard<std::mutex> lock( requested_cids_mutex_ );
-                tracked_requests_.clear();
-            }
+        }
+        catch ( ... )
+        {
+            // Continue cancelling requests even if network teardown failed.
+        }
 
+        {
+            std::lock_guard<std::mutex> lock( requested_cids_mutex_ );
+            tracked_requests_.clear();
+        }
+
+        try
+        {
             local_requests_->cancelAll();
+        }
+        catch ( ... )
+        {
+            // A request callback must not throw out of the destructor.
         }
     }
 
@@ -111,37 +132,44 @@ namespace sgns::ipfs_lite::ipfs::graphsync
             return local_requests_->newRejectedRequest( std::move( callback ) );
         }
 
-        //if (selector.empty()) {
-        //  selector = kSelectorMatcher;
-        //}
-
-        // Never call into Network under requested_cids_mutex_: its callbacks re-enter onResponse.
-        LocalRequests::NewRequest newRequest;
+        // Avoid allocating an ID and serializing a known duplicate. Concurrent callers
+        // can still race, so check again when publishing the request below.
+        if ( auto state = getRequestState( root_cid ); state && state.value() == RequestState::IN_PROGRESS )
         {
-            std::lock_guard<std::mutex> lock( requested_cids_mutex_ );
-            auto                        it = tracked_requests_.find( root_cid );
+            return local_requests_->newRejectedRequest( std::move( callback ) );
+        }
 
-            if ( it != tracked_requests_.end() && it->second.state == RequestState::IN_PROGRESS )
+        // Register locally first so either stop() drains the request or we reject it here.
+        auto now        = scheduler_->now();
+        auto newRequest = local_requests_->newRequest( root_cid, selector, extensions, std::move( callback ) );
+        if ( newRequest.request_id <= 0 )
+        {
+            return std::move( newRequest.subscription );
+        }
+
+        {
+            std::unique_lock<std::mutex> lock( requested_cids_mutex_ );
+            if ( !started_ )
             {
-                logger()->trace( "makeRequest: already in progress for {}", root_cid.toString().value() );
-                return local_requests_->newRejectedRequest( std::move( callback ) );
+                lock.unlock();
+                local_requests_->onResponse( newRequest.request_id, RS_REJECTED_LOCALLY, {} );
+                return {};
             }
 
-            newRequest = local_requests_->newRequest( root_cid, selector, extensions, std::move( callback ) );
-
-            auto now                    = scheduler_->now();
+            auto it = tracked_requests_.find( root_cid );
+            if ( it != tracked_requests_.end() && it->second.state == RequestState::IN_PROGRESS )
+            {
+                lock.unlock();
+                logger()->trace( "makeRequest: already in progress for {}", root_cid.toString().value() );
+                return local_requests_->rejectDuplicate( newRequest.request_id );
+            }
             tracked_requests_[root_cid] = { RequestState::IN_PROGRESS, newRequest.request_id, now, now };
         }
 
-        if ( newRequest.request_id > 0 )
-        {
-            assert( newRequest.body );
-            assert( !newRequest.body->empty() );
-
-            logger()->trace( "makeRequest: sending request to peer {}", peer.toBase58().substr( 46 ) );
-
-            network_->makeRequest( peer, std::move( address ), newRequest.request_id, std::move( newRequest.body ) );
-        }
+        assert( newRequest.body );
+        assert( !newRequest.body->empty() );
+        logger()->trace( "makeRequest: sending request to peer {}", peer.toBase58().substr( 46 ) );
+        network_->makeRequest( peer, std::move( address ), newRequest.request_id, std::move( newRequest.body ) );
 
         return std::move( newRequest.subscription );
     }
@@ -224,21 +252,23 @@ namespace sgns::ipfs_lite::ipfs::graphsync
     {
         // TODO peer ratings according to status
         logger()->trace( "Got a block for CID {}", cid.toString().value() );
-        if ( !started_ )
-        {
-            logger()->error( "Got a block, but Graphsync Not Started" );
-            return;
-        }
 
         // Check if this is a tracked request before processing. The network layer
         // attributes every block in a message to the first block's CID, so when one
         // message carries responses for several requests the block's own CID is the
         // real root for all but the first; fall back to it.
-        bool should_mark_completed = false;
-        CID  tracked_root          = root_cid;
+        Graphsync::BlockCallback callback;
+        bool                     should_mark_completed = false;
+        CID                      tracked_root          = root_cid;
         {
             std::lock_guard<std::mutex> lock( requested_cids_mutex_ );
-            auto                        it = tracked_requests_.find( root_cid );
+            if ( !started_ || !block_cb_ )
+            {
+                logger()->error( "Got a block, but Graphsync Not Started" );
+                return;
+            }
+
+            auto it = tracked_requests_.find( root_cid );
             if ( it == tracked_requests_.end() && cid != root_cid )
             {
                 it = tracked_requests_.find( cid );
@@ -261,11 +291,12 @@ namespace sgns::ipfs_lite::ipfs::graphsync
 
             // Check if we should mark as completed after the callback
             should_mark_completed = ( it->second.state == RequestState::IN_PROGRESS );
+            callback              = block_cb_;
         }
 
         // Call the block callback first - this processes the actual data
         logger()->trace( "Block callback for CID {}", cid.toString().value() );
-        block_cb_( cid, std::move( data ) );
+        callback( cid, std::move( data ) );
 
         // Only mark as completed AFTER the block has been successfully processed
         if ( should_mark_completed )
@@ -323,7 +354,11 @@ namespace sgns::ipfs_lite::ipfs::graphsync
                     return;
                 }
 
-                auto service = self->service_.lock();
+                std::shared_ptr<merkledag::MerkleDagService> service;
+                {
+                    std::lock_guard<std::mutex> lock( self->requested_cids_mutex_ );
+                    service = self->service_.lock();
+                }
                 if ( !service )
                 {
                     logger()->trace( "onRemoteRequest service already released" );
@@ -454,11 +489,6 @@ namespace sgns::ipfs_lite::ipfs::graphsync
                     self->reqgenerator_->removeRequest( request_copy.id );
                 }
             } );
-    }
-
-    void GraphsyncImpl::cancelLocalRequest( RequestId request_id, SharedData body )
-    {
-        network_->cancelRequest( request_id, std::move( body ) );
     }
 
     void GraphsyncImpl::cleanupOldRequests()
