@@ -33,3 +33,12 @@ target_link_libraries(graphsync_stop_race_test
     p2p::p2p_varint_reader
     GTest::gmock
     )
+
+addtest(local_requests_test
+    local_requests_test.cpp
+    )
+target_link_libraries(local_requests_test
+    graphsync
+    p2p::p2p_basic_scheduler
+    GTest::gmock
+    )

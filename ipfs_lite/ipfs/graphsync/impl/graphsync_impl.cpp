@@ -33,7 +33,8 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         network_( std::move( network ) ),
         local_requests_( std::make_shared<LocalRequests>(
             std::move( scheduler ),
-            [this]( RequestId request_id, SharedData body ) { cancelLocalRequest( request_id, std::move( body ) ); },
+            [network = network_]( RequestId request_id, SharedData body )
+            { network->cancelRequest( request_id, std::move( body ) ); },
             generator ) ),
         io_context_( std::move( io_context ) ),
         reqgenerator_( std::move( generator ) )
@@ -131,37 +132,44 @@ namespace sgns::ipfs_lite::ipfs::graphsync
             return local_requests_->newRejectedRequest( std::move( callback ) );
         }
 
-        //if (selector.empty()) {
-        //  selector = kSelectorMatcher;
-        //}
-
-        // Never call into Network under requested_cids_mutex_: its callbacks re-enter onResponse.
-        LocalRequests::NewRequest newRequest;
+        // Avoid allocating an ID and serializing a known duplicate. Concurrent callers
+        // can still race, so check again when publishing the request below.
+        if ( auto state = getRequestState( root_cid ); state && state.value() == RequestState::IN_PROGRESS )
         {
-            std::lock_guard<std::mutex> lock( requested_cids_mutex_ );
-            auto                        it = tracked_requests_.find( root_cid );
+            return local_requests_->newRejectedRequest( std::move( callback ) );
+        }
 
-            if ( it != tracked_requests_.end() && it->second.state == RequestState::IN_PROGRESS )
+        // Register locally first so either stop() drains the request or we reject it here.
+        auto now        = scheduler_->now();
+        auto newRequest = local_requests_->newRequest( root_cid, selector, extensions, std::move( callback ) );
+        if ( newRequest.request_id <= 0 )
+        {
+            return std::move( newRequest.subscription );
+        }
+
+        {
+            std::unique_lock<std::mutex> lock( requested_cids_mutex_ );
+            if ( !started_ )
             {
-                logger()->trace( "makeRequest: already in progress for {}", root_cid.toString().value() );
-                return local_requests_->newRejectedRequest( std::move( callback ) );
+                lock.unlock();
+                local_requests_->onResponse( newRequest.request_id, RS_REJECTED_LOCALLY, {} );
+                return {};
             }
 
-            newRequest = local_requests_->newRequest( root_cid, selector, extensions, std::move( callback ) );
-
-            auto now                    = scheduler_->now();
+            auto it = tracked_requests_.find( root_cid );
+            if ( it != tracked_requests_.end() && it->second.state == RequestState::IN_PROGRESS )
+            {
+                lock.unlock();
+                logger()->trace( "makeRequest: already in progress for {}", root_cid.toString().value() );
+                return local_requests_->rejectDuplicate( newRequest.request_id );
+            }
             tracked_requests_[root_cid] = { RequestState::IN_PROGRESS, newRequest.request_id, now, now };
         }
 
-        if ( newRequest.request_id > 0 )
-        {
-            assert( newRequest.body );
-            assert( !newRequest.body->empty() );
-
-            logger()->trace( "makeRequest: sending request to peer {}", peer.toBase58().substr( 46 ) );
-
-            network_->makeRequest( peer, std::move( address ), newRequest.request_id, std::move( newRequest.body ) );
-        }
+        assert( newRequest.body );
+        assert( !newRequest.body->empty() );
+        logger()->trace( "makeRequest: sending request to peer {}", peer.toBase58().substr( 46 ) );
+        network_->makeRequest( peer, std::move( address ), newRequest.request_id, std::move( newRequest.body ) );
 
         return std::move( newRequest.subscription );
     }
@@ -481,11 +489,6 @@ namespace sgns::ipfs_lite::ipfs::graphsync
                     self->reqgenerator_->removeRequest( request_copy.id );
                 }
             } );
-    }
-
-    void GraphsyncImpl::cancelLocalRequest( RequestId request_id, SharedData body )
-    {
-        network_->cancelRequest( request_id, std::move( body ) );
     }
 
     void GraphsyncImpl::cleanupOldRequests()

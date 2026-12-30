@@ -92,6 +92,100 @@ namespace sgns::ipfs_lite::ipfs::graphsync::test
         EXPECT_EQ( calls, 0 );
     }
 
+    TEST_F( GraphsyncStopRace, TerminalErrorAfterCancellationAllowsRetry )
+    {
+        auto impl = std::static_pointer_cast<GraphsyncImpl>( graphsync );
+        auto id   = impl->getRequestInfo( cid )->request_id;
+        subscription.cancel();
+        EXPECT_EQ( graphsync->getRequestState( cid ).value(), Graphsync::RequestState::IN_PROGRESS );
+
+        feedback->onResponse( peer, id, RS_NOT_FOUND, {} );
+        EXPECT_EQ( graphsync->getRequestState( cid ).value(), Graphsync::RequestState::FAILED );
+
+        auto retry = graphsync->makeRequest( peer, boost::none, cid, {}, {}, []( auto, auto ) {} );
+        EXPECT_EQ( graphsync->getRequestState( cid ).value(), Graphsync::RequestState::IN_PROGRESS );
+        EXPECT_NE( impl->getRequestInfo( cid )->request_id, id );
+    }
+
+    TEST_F( GraphsyncStopRace, DuplicateIsRejectedAsynchronously )
+    {
+        libp2p::basic::Scheduler::Callback notify;
+        ON_CALL( *scheduler, scheduleImplMockCall( testing::_, 0ms, false ) )
+            .WillByDefault( [&]( auto &cb, auto, bool )
+                            {
+                                notify = std::move( cb );
+                                return libp2p::basic::Scheduler::Handle{};
+                            } );
+
+        auto duplicate = graphsync->makeRequest( peer, boost::none, cid, {}, {}, [this]( auto status, auto )
+                                                 {
+                                                     EXPECT_EQ( status, RS_REJECTED_LOCALLY );
+                                                     ++calls;
+                                                 } );
+        EXPECT_EQ( calls, 0 );
+        ASSERT_TRUE( notify );
+        notify();
+        EXPECT_EQ( calls, 1 );
+        EXPECT_EQ( graphsync->getRequestState( cid ).value(), Graphsync::RequestState::IN_PROGRESS );
+    }
+
+    TEST_F( GraphsyncStopRace, DuplicateAfterFirstCheckIsRejectedOnce )
+    {
+        auto         other = common::getCidOf( common::Buffer{ 4, 5, 6 } ).value();
+        Subscription winner;
+        // Publish a competing request between the first duplicate check and registration.
+        EXPECT_CALL( *scheduler, nowMockCall() )
+            .WillOnce( [&]
+                       {
+                           winner = graphsync->makeRequest( peer, boost::none, other, {}, {}, []( auto, auto ) {} );
+                           return 0ms;
+                       } )
+            .WillOnce( testing::Return( 0ms ) );
+
+        libp2p::basic::Scheduler::Callback notify;
+        ON_CALL( *scheduler, scheduleImplMockCall( testing::_, 0ms, false ) )
+            .WillByDefault( [&]( auto &cb, auto, bool )
+                            {
+                                notify = std::move( cb );
+                                return libp2p::basic::Scheduler::Handle{};
+                            } );
+        auto duplicate = graphsync->makeRequest( peer, boost::none, other, {}, {}, [this]( auto status, auto )
+                                                 {
+                                                     EXPECT_EQ( status, RS_REJECTED_LOCALLY );
+                                                     ++calls;
+                                                 } );
+        EXPECT_EQ( calls, 0 );
+        ASSERT_TRUE( notify );
+        notify();
+        EXPECT_EQ( calls, 1 );
+        EXPECT_EQ( graphsync->getRequestState( other ).value(), Graphsync::RequestState::IN_PROGRESS );
+        graphsync->stop();
+        EXPECT_EQ( calls, 1 );
+    }
+
+    TEST_F( GraphsyncStopRace, StopDuringMakeRequest )
+    {
+        auto              other = common::getCidOf( common::Buffer{ 4, 5, 6 } ).value();
+        std::future<void> stopped;
+        EXPECT_CALL( *scheduler, nowMockCall() )
+            .WillOnce( [&]
+                       {
+                           stopped = std::async( std::launch::async, [this] { graphsync->stop(); } );
+                           EXPECT_EQ( stopped.wait_for( 2s ), std::future_status::ready );
+                           return 0ms;
+                       } );
+
+        auto request = graphsync->makeRequest( peer, boost::none, other, {}, {}, [this]( auto status, auto )
+                                               {
+                                                   EXPECT_EQ( status, RS_REJECTED_LOCALLY );
+                                                   ++calls;
+                                               } );
+        ASSERT_TRUE( stopped.valid() );
+        stopped.get();
+        EXPECT_FALSE( graphsync->getRequestState( other ) );
+        EXPECT_EQ( calls, 1 );
+    }
+
     TEST_F( GraphsyncStopRace, StopDuringBlockDelivery )
     {
         auto              closing_peer = std::make_shared<std::promise<void>>();

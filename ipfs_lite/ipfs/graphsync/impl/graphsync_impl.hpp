@@ -67,11 +67,6 @@ namespace sgns::ipfs_lite::ipfs::graphsync
         boost::optional<RequestInfo> getRequestInfo( const CID &root_cid ) const;
 
     private:
-        /// Callback from LocalRequests module. Cancels a request made by this host
-        /// \param request_id request ID
-        /// \param body request wire protocol data
-        void cancelLocalRequest( RequestId request_id, SharedData body );
-
         // Graphsync interface overrides
         void         start( std::shared_ptr<merkledag::MerkleDagService> service, BlockCallback callback ) override;
         void         stop() override;
